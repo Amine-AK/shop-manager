@@ -17,6 +17,7 @@ Examples:
 import argparse
 import csv
 import os
+import random
 import re
 import sys
 import time
@@ -207,6 +208,15 @@ class WhatsApp:
         return False, "ما تأكدش الإرسال"
 
 
+# ---------------------------------------------------------------- pacing
+
+def next_wait(now, until, left, minimum):
+    """Seconds to wait before the next message so the `left` messages end by `until`,
+    ±30% at random (WhatsApp is less suspicious of an irregular rhythm). Never below `minimum`."""
+    base = max(minimum, (until - now).total_seconds() / max(1, left))
+    return max(minimum, base * random.uniform(0.7, 1.3))
+
+
 # ---------------------------------------------------------------- main
 
 def main(argv=None):
@@ -217,6 +227,8 @@ def main(argv=None):
     p.add_argument("--credentials", default="service_account.json", help="service account JSON key")
     p.add_argument("--tab", default=TAB, help="tab name (default: %(default)s)")
     p.add_argument("--delay", type=float, default=2, help="seconds between two messages (default: %(default)s)")
+    p.add_argument("--until", help="spread the messages until this time today, e.g. 20:00 (the wait is "
+                                    "worked out from the time left; --delay is then the shortest wait)")
     p.add_argument("--max", type=int, default=0, help="stop after this many messages (0 = all)")
     p.add_argument("--dry-run", action="store_true", help="only print who would get which message")
     p.add_argument("--login-only", action="store_true", help="open WhatsApp Web to scan the QR code, then exit")
@@ -248,7 +260,17 @@ def main(argv=None):
     if args.max:
         todo = todo[:args.max]
 
-    print(f"\n📋 {len(todo)} زبون متأخر غادي يتصيفط ليهم (اليوم {today:%d/%m/%Y})\n")
+    until = None
+    if args.until:
+        h, m = map(int, args.until.split(":"))
+        until = datetime.now(TIMEZONE).replace(hour=h, minute=m, second=0, microsecond=0)
+        if until <= datetime.now(TIMEZONE):
+            p.error(f"--until {args.until} has already passed today")
+    print(f"\n📋 {len(todo)} زبون متأخر غادي يتصيفط ليهم (اليوم {today:%d/%m/%Y})")
+    if until and todo:
+        every = (until - datetime.now(TIMEZONE)).total_seconds() / len(todo)
+        print(f"⏱️  تقريبا رسالة كل {every / 60:.1f} دقيقة حتى {args.until}")
+    print()
     if args.dry_run or not todo:
         for c in todo:
             print(f"--- سطر {c.row} | {c.name} | +{c.phone} | فات بـ {(today - c.due).days} يوم\n{c.message}\n")
@@ -265,7 +287,9 @@ def main(argv=None):
             print(f"{'✅' if ok else '❌'} [{i}/{len(todo)}] {c.name} +{c.phone}: {detail}")
             sent, failed = sent + ok, failed + (not ok)
             if i < len(todo):
-                time.sleep(args.delay)
+                wait = next_wait(datetime.now(TIMEZONE), until, len(todo) - i, args.delay) if until else args.delay
+                print(f"⏳ كنتسناو {wait / 60:.1f} دقيقة…" if wait >= 60 else f"⏳ كنتسناو {wait:.0f} ثانية…")
+                time.sleep(wait)
     print(f"\n🎉 سالينا: {sent} تصيفطو، {failed} ما تصيفطوش. السجل: {args.log}")
     return 0 if not failed else 2
 
