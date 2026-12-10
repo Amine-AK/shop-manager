@@ -1,0 +1,274 @@
+"""Send a WhatsApp reminder to every late customer (الزبناء المتأخرين) of the
+credit sheet, one message every 2 seconds, through WhatsApp Web.
+
+Late = still owes money (column «المتبقي» > 0) and the next payment date
+(«الدفعة المقبلة») is before today (Africa/Casablanca).
+
+It reads the tab «الزبناء» written by the credit app (kridiBaseManager):
+A id, B name, C phone, D instalment, E period, F next due date, J remaining.
+
+Examples:
+    python late_reminders.py --sheet-id <ID> --credentials service_account.json --dry-run
+    python late_reminders.py --login-only
+    python late_reminders.py --sheet-id <ID> --credentials service_account.json
+    python late_reminders.py --csv zbna.csv            # the tab downloaded as CSV
+"""
+
+import argparse
+import csv
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+TIMEZONE = ZoneInfo("Africa/Casablanca")
+TAB = "الزبناء"
+SHOP_NAME = "ELECTRO-LMESTOUR"
+SHOP_PHONE = "0662275062"
+
+# Columns of «الزبناء» (0-based).
+COL_ID, COL_NAME, COL_PHONE, COL_INSTALLMENT, COL_PERIOD, COL_DUE, COL_REMAINING = 0, 1, 2, 3, 4, 5, 9
+MANUAL_PERIODS = ("تحديد يدوي", "تحديث يدوي")
+
+
+# ---------------------------------------------------------------- reading the sheet
+
+def load_rows(args):
+    if args.csv:
+        with open(args.csv, newline="", encoding="utf-8-sig") as f:
+            return list(csv.reader(f))[1:]
+    import gspread
+    client = gspread.service_account(filename=args.credentials)
+    ws = client.open_by_key(args.sheet_id).worksheet(args.tab)
+    return ws.get_all_values()[1:]
+
+
+def number(value):
+    """«1 500,50» → 1500.5; empty or text → 0."""
+    text = re.sub(r"[\s  ]", "", str(value or "")).replace(",", ".")
+    m = re.search(r"-?\d+(?:\.\d+)?", text)
+    return float(m.group()) if m else 0.0
+
+
+def parse_date(value):
+    """yyyy-mm-dd, dd/mm/yyyy or a Sheets serial number → date, else None."""
+    text = str(value or "").strip()
+    try:
+        if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", text):
+            return date.fromisoformat("-".join(p.zfill(2) for p in text.split("-")))
+        m = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", text)
+        if m:
+            return date(int(m[3]), int(m[2]), int(m[1]))
+        if re.fullmatch(r"\d{5}", text):
+            return date(1899, 12, 30) + timedelta(days=int(text))
+    except ValueError:
+        pass
+    return None
+
+
+def intl_phone(phone):
+    """0661234567 / +212 661… → 212661234567."""
+    d = re.sub(r"\D", "", str(phone or ""))
+    if d.startswith("00"):
+        d = d[2:]
+    if d.startswith("212"):
+        return d
+    if d.startswith("0"):
+        return "212" + d[1:]
+    return "212" + d if len(d) == 9 else d
+
+
+def amount(n):
+    n = round(n, 2)
+    return f"{int(n):,}".replace(",", ".") if n == int(n) else f"{n:.2f}"
+
+
+@dataclass
+class Late:
+    row: int
+    name: str
+    phone: str
+    due: date
+    remaining: float
+    installment: float
+    period: str
+
+    @property
+    def message(self):
+        lines = [f"السلام عليكم {self.name} 👋", f"تذكير من {SHOP_NAME}:",
+                 f"📅 الدفعة ديالكم كانت نهار {self.due:%d/%m/%Y}.",
+                 f"💰 الباقي: *{amount(self.remaining)} درهم*"]
+        if self.installment > 0:
+            every = f" (كل {self.period})" if self.period and self.period not in MANUAL_PERIODS else ""
+            lines.append(f"🔁 الطريطة: {amount(self.installment)} درهم{every}")
+        lines += ["", "المرجو تخلصو فأقرب وقت. شكراً 🙏", f"🏪 {SHOP_NAME}", f"📞 {SHOP_PHONE}"]
+        return "\n".join(lines)
+
+
+def late_customers(rows, today):
+    out = []
+    for i, r in enumerate(rows, start=2):
+        cell = lambda c: r[c].strip() if c < len(r) else ""
+        if not cell(COL_ID) or not cell(COL_NAME):
+            continue
+        due = parse_date(cell(COL_DUE))
+        remaining = number(cell(COL_REMAINING))
+        if remaining <= 0 or not due or due >= today:
+            continue
+        out.append(Late(i, cell(COL_NAME), intl_phone(cell(COL_PHONE)), due, remaining,
+                        number(cell(COL_INSTALLMENT)), cell(COL_PERIOD)))
+    return sorted(out, key=lambda x: x.due)
+
+
+# ---------------------------------------------------------------- log (no double message the same day)
+
+LOG_FIELDS = ["sent_at", "row", "name", "phone", "due", "remaining", "result", "detail"]
+
+
+def sent_today(log_path, today):
+    if not os.path.exists(log_path):
+        return set()
+    with open(log_path, newline="", encoding="utf-8") as f:
+        return {e["phone"] for e in csv.DictReader(f) if e["result"] == "sent" and e["sent_at"][:10] == today.isoformat()}
+
+
+def write_log(log_path, c, result, detail):
+    new = not os.path.exists(log_path)
+    with open(log_path, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=LOG_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow({"sent_at": datetime.now(TIMEZONE).isoformat(timespec="seconds"), "row": c.row, "name": c.name,
+                    "phone": c.phone, "due": c.due.isoformat(), "remaining": c.remaining, "result": result, "detail": detail})
+
+
+# ---------------------------------------------------------------- WhatsApp Web
+
+WHATSAPP_URL = "https://web.whatsapp.com"
+SEL_CHAT_LIST = "#pane-side"
+SEL_QR = "canvas[aria-label], div[data-ref]"
+SEL_BOX = 'footer div[contenteditable="true"]'
+SEL_INVALID = 'div[role="dialog"]:has(button), div[data-animate-modal-popup="true"]:has(button)'
+SEL_PENDING = 'span[data-icon="msg-time"]'
+
+
+class WhatsApp:
+    def __init__(self, profile_dir, headless=False):
+        self.profile_dir, self.headless = profile_dir, headless
+
+    def __enter__(self):
+        from playwright.sync_api import sync_playwright
+        self._pw = sync_playwright().start()
+        self._ctx = self._pw.chromium.launch_persistent_context(self.profile_dir, headless=self.headless,
+                                                                viewport={"width": 1280, "height": 900})
+        self.page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+        return self
+
+    def __exit__(self, *exc):
+        self._ctx.close()
+        self._pw.stop()
+
+    def login(self, timeout_s=180):
+        self.page.goto(WHATSAPP_URL)
+        deadline, asked = time.monotonic() + timeout_s, False
+        while time.monotonic() < deadline:
+            if self.page.locator(SEL_CHAT_LIST).count():
+                return True
+            if not asked and self.page.locator(SEL_QR).count():
+                print("📱 سكاني الـ QR بالتيليفون ديال المحل: WhatsApp > الأجهزة المرتبطة > ربط جهاز")
+                asked = True
+            time.sleep(1)
+        return False
+
+    def send(self, phone, text, timeout_s=60):
+        self.page.goto(f"{WHATSAPP_URL}/send?phone={phone}&text={quote(text)}")
+        box, popup = self.page.locator(SEL_BOX).last, self.page.locator(SEL_INVALID)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if box.count() and box.is_visible() and box.inner_text().strip():
+                break
+            if popup.count() and popup.first.is_visible() and not box.count():
+                return False, "الرقم ماشي فواتساب"
+            if time.monotonic() > deadline:
+                return False, "الشات ما تحلش فالوقت"
+            time.sleep(0.5)
+        box.click()
+        box.press("End")
+        box.press("Enter")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if not box.inner_text().strip() and not self.page.locator(SEL_PENDING).count():
+                return True, "sent"
+            time.sleep(0.5)
+        return False, "ما تأكدش الإرسال"
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--sheet-id", help="Google Sheet ID (the long code in the sheet URL)")
+    src.add_argument("--csv", help="the «الزبناء» tab downloaded as CSV")
+    p.add_argument("--credentials", default="service_account.json", help="service account JSON key")
+    p.add_argument("--tab", default=TAB, help="tab name (default: %(default)s)")
+    p.add_argument("--delay", type=float, default=2, help="seconds between two messages (default: %(default)s)")
+    p.add_argument("--max", type=int, default=0, help="stop after this many messages (0 = all)")
+    p.add_argument("--dry-run", action="store_true", help="only print who would get which message")
+    p.add_argument("--login-only", action="store_true", help="open WhatsApp Web to scan the QR code, then exit")
+    p.add_argument("--headless", action="store_true", help="hide the browser (after the QR code was scanned)")
+    p.add_argument("--profile-dir", default=".wa-profile", help="keeps the WhatsApp login")
+    p.add_argument("--log", default="sent_log.csv", help="log of the messages (a customer gets one per day)")
+    p.add_argument("--today", help="pretend today is YYYY-MM-DD (tests)")
+    args = p.parse_args(argv)
+
+    if args.login_only:
+        with WhatsApp(args.profile_dir) as wa:
+            ok = wa.login()
+        print("✅ دخلتي، الجلسة تحفظات." if ok else "❌ ما تكملش الدخول.")
+        return 0 if ok else 1
+    if not (args.sheet_id or args.csv):
+        p.error("give --sheet-id or --csv")
+
+    today = date.fromisoformat(args.today) if args.today else datetime.now(TIMEZONE).date()
+    late = late_customers(load_rows(args), today)
+    done = sent_today(args.log, today)
+    todo = []
+    for c in late:
+        if not re.fullmatch(r"\d{11,15}", c.phone):
+            print(f"⚠️  سطر {c.row} {c.name}: الرقم غالط، تخطيناه")
+        elif c.phone in done:
+            print(f"⏭️  سطر {c.row} {c.name}: توصل بتذكير اليوم، تخطيناه")
+        else:
+            todo.append(c)
+    if args.max:
+        todo = todo[:args.max]
+
+    print(f"\n📋 {len(todo)} زبون متأخر غادي يتصيفط ليهم (اليوم {today:%d/%m/%Y})\n")
+    if args.dry_run or not todo:
+        for c in todo:
+            print(f"--- سطر {c.row} | {c.name} | +{c.phone} | فات بـ {(today - c.due).days} يوم\n{c.message}\n")
+        return 0
+
+    sent = failed = 0
+    with WhatsApp(args.profile_dir, headless=args.headless) as wa:
+        if not wa.login():
+            print("❌ ماشي داخل لواتساب ويب. شغل --login-only الأول.")
+            return 1
+        for i, c in enumerate(todo, start=1):
+            ok, detail = wa.send(c.phone, c.message)
+            write_log(args.log, c, "sent" if ok else "failed", detail)
+            print(f"{'✅' if ok else '❌'} [{i}/{len(todo)}] {c.name} +{c.phone}: {detail}")
+            sent, failed = sent + ok, failed + (not ok)
+            if i < len(todo):
+                time.sleep(args.delay)
+    print(f"\n🎉 سالينا: {sent} تصيفطو، {failed} ما تصيفطوش. السجل: {args.log}")
+    return 0 if not failed else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
