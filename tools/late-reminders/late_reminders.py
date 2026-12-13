@@ -82,6 +82,9 @@ def google_client(args, env):
 def load_xlsx(path, tab):
     """Rows of one tab of an Excel file (the backup of the Google Sheet), header dropped."""
     from openpyxl import load_workbook
+    if not os.path.isfile(path):
+        raise SystemExit(f"❌ ما لقيناش الملف «{path}» فـ {os.getcwd()}. حط الملف حدا السكريبت، "
+                         "ولا عطي الطريق كامل (مثلا ~/Downloads/الملف.xlsx).")
     wb = load_workbook(path, read_only=True, data_only=True)
     if tab not in wb.sheetnames:
         raise SystemExit(f"❌ ما لقيناش الورقة «{tab}» فـ {path}. الأوراق لي فيه: {', '.join(wb.sheetnames)}")
