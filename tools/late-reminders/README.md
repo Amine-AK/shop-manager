@@ -34,6 +34,14 @@ next to the script, and every later run opens WhatsApp already logged in.
 `--chrome` uses the Google Chrome installed on the PC instead of Playwright's
 browser (then `python -m playwright install chromium` is not needed).
 
-Your everyday Chrome profile can't be used directly: Chrome refuses to be
-driven by a script on its own default profile, and a profile can't be open in
-two windows at once. Use the script's own profile and scan the QR once.
+Your everyday Chrome profiles can't be driven directly (Chrome refuses it), but
+the WhatsApp login of one of them can be copied into the script's profile:
+
+```bash
+python late_reminders.py --list-chrome-profiles                  # folder | name | email
+python late_reminders.py --from-chrome-profile "shop@gmail.com" --login-only
+```
+
+`--from-chrome-profile` takes the profile's folder («Profile 3»), its name or
+its email. Close Chrome completely before (also the icon near the clock). If
+WhatsApp still shows a QR code, scan it once: it is then kept in `.wa-profile`.

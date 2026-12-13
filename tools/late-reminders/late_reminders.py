@@ -16,9 +16,11 @@ Examples:
 
 import argparse
 import csv
+import json
 import os
 import random
 import re
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -217,6 +219,61 @@ class WhatsApp:
         return False, "ما تأكدش الإرسال"
 
 
+# ---------------------------------------------------------------- the PC's Chrome profiles
+
+def chrome_user_data():
+    """Where Google Chrome keeps its profiles on this PC (CHROME_USER_DATA overrides it)."""
+    if os.environ.get("CHROME_USER_DATA"):
+        return os.environ["CHROME_USER_DATA"]
+    if sys.platform.startswith("win"):
+        return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "User Data")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/Google/Chrome")
+    return os.path.expanduser("~/.config/google-chrome")
+
+
+def chrome_profiles():
+    """[(folder, name, email)] of the Chrome profiles, from Chrome's «Local State» file."""
+    with open(os.path.join(chrome_user_data(), "Local State"), encoding="utf-8") as f:
+        cache = json.load(f).get("profile", {}).get("info_cache", {})
+    return sorted(((d, i.get("name", ""), i.get("user_name", "")) for d, i in cache.items()), key=lambda x: x[0])
+
+
+def find_chrome_profile(wanted):
+    """A profile by its folder («Profile 3»), its name or its email."""
+    w = wanted.strip().lower()
+    for d, name, email in chrome_profiles():
+        if w in (d.lower(), name.lower(), email.lower()):
+            return d
+    return None
+
+
+# WhatsApp Web keeps its login in these folders of a profile.
+WHATSAPP_DATA = [
+    os.path.join("IndexedDB", "https_web.whatsapp.com_0.indexeddb.leveldb"),
+    os.path.join("IndexedDB", "https_web.whatsapp.com_0.indexeddb.blob"),
+    "Local Storage",
+]
+
+
+def copy_whatsapp_login(profile_folder, target_dir):
+    """Copy the WhatsApp Web login of one Chrome profile into the script's own profile.
+    Chrome refuses to be driven by a script on its everyday profiles, so the script
+    works on a copy. Chrome must be closed, or the copy can be half written."""
+    src = os.path.join(chrome_user_data(), profile_folder)
+    dst = os.path.join(target_dir, "Default")
+    copied = 0
+    for part in WHATSAPP_DATA:
+        a, b = os.path.join(src, part), os.path.join(dst, part)
+        if not os.path.exists(a):
+            continue
+        if os.path.exists(b):
+            shutil.rmtree(b)
+        shutil.copytree(a, b, ignore=shutil.ignore_patterns("LOCK"))
+        copied += 1
+    return copied
+
+
 # ---------------------------------------------------------------- pacing
 
 def next_wait(now, until, left, minimum):
@@ -244,9 +301,35 @@ def main(argv=None):
     p.add_argument("--headless", action="store_true", help="hide the browser (after the QR code was scanned)")
     p.add_argument("--profile-dir", default=".wa-profile", help="keeps the WhatsApp login")
     p.add_argument("--chrome", action="store_true", help="use the Google Chrome installed on the PC")
+    p.add_argument("--list-chrome-profiles", action="store_true", help="show the PC's Chrome profiles, then exit")
+    p.add_argument("--from-chrome-profile", metavar="PROFILE",
+                   help="copy the WhatsApp login of this Chrome profile (folder, name or email; "
+                        "see --list-chrome-profiles). Close Chrome first.")
     p.add_argument("--log", default="sent_log.csv", help="log of the messages (a customer gets one per day)")
     p.add_argument("--today", help="pretend today is YYYY-MM-DD (tests)")
     args = p.parse_args(argv)
+
+    if args.list_chrome_profiles:
+        try:
+            profiles = chrome_profiles()
+        except OSError:
+            print(f"❌ ما لقيناش Chrome فـ {chrome_user_data()}")
+            return 1
+        print("البروفيلات ديال Chrome (استعمل الاسم ولا الإيميل مع --from-chrome-profile):\n")
+        for d, name, email in profiles:
+            print(f"  {d:<12} | {name:<20} | {email}")
+        return 0
+    if args.from_chrome_profile:
+        folder = find_chrome_profile(args.from_chrome_profile)
+        if not folder:
+            print(f"❌ ما كاينش بروفيل «{args.from_chrome_profile}». شوف --list-chrome-profiles")
+            return 1
+        n = copy_whatsapp_login(folder, args.profile_dir)
+        if not n:
+            print(f"❌ البروفيل «{folder}» ما فيهش واتساب ويب. حل واتساب ويب فيه الأول، ولا سكاني الـ QR بـ --login-only")
+            return 1
+        print(f"✅ تنقل الدخول ديال واتساب من «{folder}». إلا طلب منك الـ QR، سكانيه مرة وحدة.")
+        args.chrome = True
 
     if args.login_only:
         with WhatsApp(args.profile_dir, chrome=args.chrome) as wa:
