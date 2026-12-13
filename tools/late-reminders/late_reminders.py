@@ -351,6 +351,20 @@ def next_wait(now, until, left, minimum):
     return max(minimum, base * random.uniform(0.7, 1.3))
 
 
+def batch_wait(sent, delay, batch, pause):
+    """In groups: after every `batch` messages a long `pause`, else the short `delay`;
+    both ±15% at random so the rhythm isn't machine-regular."""
+    base = pause if sent % batch == 0 else delay
+    return base * random.uniform(0.85, 1.15)
+
+
+def batch_duration(count, delay, batch, pause):
+    """Rough total time in seconds for `count` messages sent in groups (without the sending itself)."""
+    waits = max(0, count - 1)
+    pauses = (count - 1) // batch if count else 0
+    return pauses * pause + (waits - pauses) * delay
+
+
 # ---------------------------------------------------------------- the list shown before sending
 
 def show_list(todo, today):
@@ -382,6 +396,9 @@ def main(argv=None):
     p.add_argument("--delay", type=float, default=2, help="seconds between two messages (default: %(default)s)")
     p.add_argument("--until", help="spread the messages until this time today, e.g. 20:00 (the wait is "
                                     "worked out from the time left; --delay is then the shortest wait)")
+    p.add_argument("--batch", type=int, default=0, help="send in groups of this many messages (e.g. 10), "
+                                                       "with --delay between them and --pause after each group")
+    p.add_argument("--pause", type=float, default=180, help="seconds to wait after each group (default: %(default)s)")
     p.add_argument("--max", type=int, default=0, help="stop after this many messages (0 = all)")
     p.add_argument("--dry-run", action="store_true", help="only print who would get which message")
     p.add_argument("--login-only", action="store_true", help="open WhatsApp Web to scan the QR code, then exit")
@@ -443,6 +460,10 @@ def main(argv=None):
     if args.max:
         todo = todo[:args.max]
 
+    if args.batch and args.until:
+        p.error("choose --batch or --until, not both")
+    if args.batch < 0:
+        p.error("--batch must be a positive number")
     until = None
     if args.until:
         h, m = map(int, args.until.split(":"))
@@ -453,6 +474,11 @@ def main(argv=None):
     if until and todo:
         every = (until - datetime.now(TIMEZONE)).total_seconds() / len(todo)
         print(f"⏱️  تقريبا رسالة كل {every / 60:.1f} دقيقة حتى {args.until}")
+    if args.batch and todo:
+        total = batch_duration(len(todo), args.delay, args.batch, args.pause)
+        end = datetime.now(TIMEZONE) + timedelta(seconds=total + 5 * len(todo))
+        print(f"⏱️  مجموعات ديال {args.batch}: رسالة كل {args.delay:.0f} ثانية، و {args.pause / 60:.1f} دقيقة راحة بين كل مجموعة. "
+              f"غادي يسالي تقريبا مع {end:%H:%M}")
     print()
     if not todo:
         return 0
@@ -483,7 +509,14 @@ def main(argv=None):
             print(f"{'✅' if ok else '❌'} [{i}/{len(todo)}] {c.name} +{c.phone}: {detail}")
             sent, failed = sent + ok, failed + (not ok)
             if i < len(todo):
-                wait = next_wait(datetime.now(TIMEZONE), until, len(todo) - i, args.delay) if until else args.delay
+                if until:
+                    wait = next_wait(datetime.now(TIMEZONE), until, len(todo) - i, args.delay)
+                elif args.batch:
+                    wait = batch_wait(i, args.delay, args.batch, args.pause)
+                    if i % args.batch == 0:
+                        print(f"☕ سالات مجموعة ({i}/{len(todo)}). راحة…")
+                else:
+                    wait = args.delay
                 print(f"⏳ كنتسناو {wait / 60:.1f} دقيقة…" if wait >= 60 else f"⏳ كنتسناو {wait:.0f} ثانية…")
                 time.sleep(wait)
     print(f"\n🎉 سالينا: {sent} تصيفطو، {failed} ما تصيفطوش. السجل: {args.log}")
