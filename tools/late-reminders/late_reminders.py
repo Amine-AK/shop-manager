@@ -207,6 +207,14 @@ def sent_today(log_path, today):
         return {e["phone"] for e in csv.DictReader(f) if e["result"] == "sent" and e["sent_at"][:10] == today.isoformat()}
 
 
+def not_on_whatsapp(log_path):
+    """Numbers found not on WhatsApp in earlier runs: skipped (--retry-no-whatsapp tries them again)."""
+    if not os.path.exists(log_path):
+        return set()
+    with open(log_path, newline="", encoding="utf-8") as f:
+        return {e["phone"] for e in csv.DictReader(f) if e["result"] == NO_WHATSAPP}
+
+
 def write_log(log_path, c, result, detail):
     new = not os.path.exists(log_path)
     with open(log_path, "a", newline="", encoding="utf-8") as f:
@@ -223,8 +231,27 @@ WHATSAPP_URL = "https://web.whatsapp.com"
 SEL_CHAT_LIST = "#pane-side"
 SEL_QR = "canvas[aria-label], div[data-ref]"
 SEL_BOX = 'footer div[contenteditable="true"]'
-SEL_INVALID = 'div[role="dialog"]:has(button), div[data-animate-modal-popup="true"]:has(button)'
+SEL_DIALOG = 'div[role="dialog"]:has(button), div[data-animate-modal-popup="true"]:has(button)'
 SEL_PENDING = 'span[data-icon="msg-time"]'
+
+# What send() returns as its first value.
+SENT, NO_WHATSAPP, FAILED = "sent", "no_whatsapp", "failed"
+
+# Words of WhatsApp's popup «this number isn't on WhatsApp» (English, French, Arabic).
+NOT_ON_WHATSAPP = ("invalid", "isn't on whatsapp", "not on whatsapp", "pas valide", "n'est pas sur whatsapp",
+                   "n’est pas sur whatsapp", "غير صالح", "غير صحيح", "ليس على واتساب", "غير موجود على واتساب")
+# Popup «WhatsApp is open in another window»: its button takes the session back.
+USE_HERE = ("use here", "utiliser ici", "استخدم هنا", "الاستخدام هنا")
+
+
+def dialog_kind(text):
+    """What a WhatsApp popup is about, from its text: "no_whatsapp", "use_here" or None (anything else)."""
+    t = " ".join(str(text or "").lower().split())
+    if any(w in t for w in USE_HERE):
+        return "use_here"
+    if any(w in t for w in NOT_ON_WHATSAPP):
+        return "no_whatsapp"
+    return None
 
 
 class WhatsApp:
@@ -265,16 +292,24 @@ class WhatsApp:
         return False
 
     def send(self, phone, text, timeout_s=60):
+        """Returns (SENT | NO_WHATSAPP | FAILED, detail)."""
         self.page.goto(f"{WHATSAPP_URL}/send?phone={phone}&text={quote(text)}")
-        box, popup = self.page.locator(SEL_BOX).last, self.page.locator(SEL_INVALID)
+        box, popup = self.page.locator(SEL_BOX).last, self.page.locator(SEL_DIALOG)
         deadline = time.monotonic() + timeout_s
         while True:
             if box.count() and box.is_visible() and box.inner_text().strip():
                 break
-            if popup.count() and popup.first.is_visible() and not box.count():
-                return False, "الرقم ماشي فواتساب"
+            if popup.count() and popup.first.is_visible():
+                kind = dialog_kind(popup.first.inner_text())
+                if kind == "no_whatsapp":
+                    return NO_WHATSAPP, "الرقم ماشي فواتساب"
+                if kind == "use_here":
+                    # WhatsApp was opened elsewhere (the phone's other window): take it back here.
+                    popup.first.locator("button").last.click()
+                    time.sleep(2)
+                    self.page.goto(f"{WHATSAPP_URL}/send?phone={phone}&text={quote(text)}")
             if time.monotonic() > deadline:
-                return False, "الشات ما تحلش فالوقت"
+                return FAILED, "الشات ما تحلش فالوقت"
             time.sleep(0.5)
         box.click()
         box.press("End")
@@ -282,9 +317,9 @@ class WhatsApp:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if not box.inner_text().strip() and not self.page.locator(SEL_PENDING).count():
-                return True, "sent"
+                return SENT, "sent"
             time.sleep(0.5)
-        return False, "ما تأكدش الإرسال"
+        return FAILED, "ما تأكدش الإرسال"
 
 
 # ---------------------------------------------------------------- the PC's Chrome profiles
@@ -393,13 +428,15 @@ def main(argv=None):
     p.add_argument("--env", default=".env", help="or read GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL and "
                                                  "GOOGLE_PRIVATE_KEY from this file (default: %(default)s)")
     p.add_argument("--tab", default=TAB, help="tab name (default: %(default)s)")
-    p.add_argument("--delay", type=float, default=2, help="seconds between two messages (default: %(default)s)")
+    p.add_argument("--delay", type=float, default=30, help="seconds between two messages (default: %(default)s)")
     p.add_argument("--until", help="spread the messages until this time today, e.g. 20:00 (the wait is "
                                     "worked out from the time left; --delay is then the shortest wait)")
-    p.add_argument("--batch", type=int, default=0, help="send in groups of this many messages (e.g. 10), "
-                                                       "with --delay between them and --pause after each group")
+    p.add_argument("--batch", type=int, default=10, help="send in groups of this many messages, with --delay between "
+                                                        "them and --pause after each group (default: %(default)s; 0 = no groups)")
     p.add_argument("--pause", type=float, default=180, help="seconds to wait after each group (default: %(default)s)")
     p.add_argument("--max", type=int, default=0, help="stop after this many messages (0 = all)")
+    p.add_argument("--retry-no-whatsapp", action="store_true",
+                   help="also try the numbers found not on WhatsApp in earlier runs")
     p.add_argument("--dry-run", action="store_true", help="only print who would get which message")
     p.add_argument("--login-only", action="store_true", help="open WhatsApp Web to scan the QR code, then exit")
     p.add_argument("--headless", action="store_true", help="hide the browser (after the QR code was scanned)")
@@ -449,10 +486,13 @@ def main(argv=None):
     today = date.fromisoformat(args.today) if args.today else datetime.now(TIMEZONE).date()
     late = late_customers(load_rows(args, {**read_env_file(args.env), **os.environ}), today)
     done = sent_today(args.log, today)
+    no_wa = set() if args.retry_no_whatsapp else not_on_whatsapp(args.log)
     todo = []
     for c in late:
         if not re.fullmatch(r"\d{11,15}", c.phone):
             print(f"⚠️  سطر {c.row} {c.name}: الرقم غالط، تخطيناه")
+        elif c.phone in no_wa:
+            print(f"🚫 سطر {c.row} {c.name}: الرقم ماشي فواتساب (من قبل)، تخطيناه")
         elif c.phone in done:
             print(f"⏭️  سطر {c.row} {c.name}: توصل بتذكير اليوم، تخطيناه")
         else:
@@ -460,8 +500,8 @@ def main(argv=None):
     if args.max:
         todo = todo[:args.max]
 
-    if args.batch and args.until:
-        p.error("choose --batch or --until, not both")
+    if args.until:
+        args.batch = 0  # --until spreads the messages by itself
     if args.batch < 0:
         p.error("--batch must be a positive number")
     until = None
@@ -498,28 +538,35 @@ def main(argv=None):
             print("🛑 تحبس، ما تصيفط والو.")
             return 0
 
-    sent = failed = 0
+    sent = failed = skipped = 0
     with WhatsApp(args.profile_dir, headless=args.headless, chrome=args.chrome) as wa:
         if not wa.login():
             print("❌ ماشي داخل لواتساب ويب. شغل --login-only الأول.")
             return 1
         for i, c in enumerate(todo, start=1):
-            ok, detail = wa.send(c.phone, c.message)
-            write_log(args.log, c, "sent" if ok else "failed", detail)
-            print(f"{'✅' if ok else '❌'} [{i}/{len(todo)}] {c.name} +{c.phone}: {detail}")
-            sent, failed = sent + ok, failed + (not ok)
+            result, detail = wa.send(c.phone, c.message)
+            write_log(args.log, c, result, detail)
+            mark = {SENT: "✅", NO_WHATSAPP: "🚫", FAILED: "❌"}[result]
+            print(f"{mark} [{i}/{len(todo)}] {c.name} +{c.phone}: {detail}")
+            if result == NO_WHATSAPP:
+                # Nothing was sent: straight to the next number, no wait, not counted in the group.
+                skipped += 1
+                continue
+            sent += result == SENT
+            failed += result == FAILED
             if i < len(todo):
                 if until:
                     wait = next_wait(datetime.now(TIMEZONE), until, len(todo) - i, args.delay)
                 elif args.batch:
-                    wait = batch_wait(i, args.delay, args.batch, args.pause)
-                    if i % args.batch == 0:
-                        print(f"☕ سالات مجموعة ({i}/{len(todo)}). راحة…")
+                    tried = sent + failed
+                    wait = batch_wait(tried, args.delay, args.batch, args.pause)
+                    if tried % args.batch == 0:
+                        print(f"☕ سالات مجموعة ديال {args.batch} ({i}/{len(todo)}). راحة…")
                 else:
                     wait = args.delay
                 print(f"⏳ كنتسناو {wait / 60:.1f} دقيقة…" if wait >= 60 else f"⏳ كنتسناو {wait:.0f} ثانية…")
                 time.sleep(wait)
-    print(f"\n🎉 سالينا: {sent} تصيفطو، {failed} ما تصيفطوش. السجل: {args.log}")
+    print(f"\n🎉 سالينا: {sent} تصيفطو، {skipped} ماشي فواتساب، {failed} ما تصيفطوش. السجل: {args.log}")
     return 0 if not failed else 2
 
 

@@ -14,11 +14,16 @@ python late_reminders.py --sheet-id <ID> --credentials service_account.json --dr
 python late_reminders.py --sheet-id <ID> --credentials service_account.json --until 20:00
 ```
 
-`--batch 10 --delay 30 --pause 180` sends in groups: about 30 s between two
-messages, about 3 minutes of rest after every 10 (both ±15% at random); 155
-messages take about 2 hours. It can't be combined with `--until`.
+By default it sends in groups (`--batch 10 --delay 30 --pause 180`): about 30 s
+between two messages, about 3 minutes of rest after every 10 (both ±15% at
+random); 155 messages take about 2 hours. `--batch 0` turns the groups off.
 
-`--until 20:00` spreads the messages over the rest of the day: the wait is the
+A number that isn't on WhatsApp is skipped at once (no wait, not counted in the
+group) and remembered in `sent_log.csv`, so later runs skip it too
+(`--retry-no-whatsapp` tries them again). A message that failed for another
+reason (chat too slow to open…) is tried again on the next run.
+
+`--until 20:00` (instead of the groups) spreads the messages over the rest of the day: the wait is the
 time left divided by the messages left, ±30% at random (155 customers from
 9:00 to 20:00 ≈ one message every 3 to 5.5 minutes). The computer must stay on,
 awake and online, with the window open, until it ends. Stopped in the middle?
