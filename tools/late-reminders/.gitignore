@@ -2,3 +2,4 @@
 sent_log.csv
 service_account.json
 .env
+logs/

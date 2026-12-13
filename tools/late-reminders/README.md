@@ -67,3 +67,16 @@ python late_reminders.py --from-chrome-profile "shop@gmail.com" --login-only
 `--from-chrome-profile` takes the profile's folder («Profile 3»), its name or
 its email. Close Chrome completely before (also the icon near the clock). If
 WhatsApp still shows a QR code, scan it once: it is then kept in `.wa-profile`.
+
+## Audio after the text
+
+`--audio-dir audios` (a folder with `1.m4a`, `2.m4a` … `15.m4a`; `.mp3` / `.ogg`
+work too) sends, right after each text, the audio of **today's day of the
+month**: with 15 files, day 1 → `1.m4a` … day 15 → `15.m4a`, day 16 → `1.m4a`
+again, day 31 → `1.m4a`. Everyone gets the same audio on a given day.
+`--audio file.m4a` sends one fixed file instead.
+
+The audio arrives as an audio file (play button), not as a voice note recorded
+live. If an audio can't be sent, the text still counts as sent (never sent
+twice); the list (`sent_log.csv`) says «✓» or «✗» after the file name, and a
+screenshot is saved in `logs/` to see what WhatsApp showed.

@@ -236,6 +236,31 @@ def write_log(log_path, c, result, detail):
                     "phone": c.phone, "due": c.due.isoformat(), "remaining": c.remaining, "result": result, "detail": detail})
 
 
+# ---------------------------------------------------------------- the day's audio
+
+AUDIO_TYPES = {".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".opus": "audio/ogg",
+               ".aac": "audio/aac", ".wav": "audio/wav", ".amr": "audio/amr"}
+
+
+def numbered_audios(folder):
+    """{n: path} of the files named 1.m4a, 2.m4a… (or .mp3, .ogg…) in `folder`."""
+    out = {}
+    for name in os.listdir(folder):
+        stem, ext = os.path.splitext(name)
+        if stem.isdigit() and ext.lower() in AUDIO_TYPES:
+            out.setdefault(int(stem), os.path.join(folder, name))
+    return out
+
+
+def audio_for_day(audios, day):
+    """The audio of a day of the month: with 15 files, day 1 → 1 … day 15 → 15, day 16 → 1 again.
+    Numbers missing from the folder are skipped (the list is taken in order)."""
+    if not audios:
+        return None
+    nums = sorted(audios)
+    return audios[nums[(day - 1) % len(nums)]]
+
+
 # ---------------------------------------------------------------- WhatsApp Web
 
 WHATSAPP_URL = "https://web.whatsapp.com"
@@ -244,6 +269,9 @@ SEL_QR = "canvas[aria-label], div[data-ref]"
 SEL_BOX = 'footer div[contenteditable="true"]'
 SEL_DIALOG = 'div[role="dialog"]:has(button), div[data-animate-modal-popup="true"]:has(button)'
 SEL_PENDING = 'span[data-icon="msg-time"]'
+# The send button of the file preview (after dropping the audio), in its known forms.
+SEL_MEDIA_SEND = ('div[role="button"][aria-label="Send"], div[role="button"][aria-label="Envoyer"], '
+                  'div[role="button"][aria-label="إرسال"], span[data-icon="send"], span[data-icon="wds-ic-send-filled"]')
 
 # What send() returns as its first value.
 SENT, NO_WHATSAPP, FAILED = "sent", "no_whatsapp", "failed"
@@ -331,6 +359,58 @@ class WhatsApp:
                 return SENT, "sent"
             time.sleep(0.5)
         return FAILED, "ما تأكدش الإرسال"
+
+    def send_audio(self, path, timeout_s=90):
+        """Send an audio file in the chat that is open (right after the text). Returns (ok, detail).
+        The file is dropped on the chat, as when dragging it from the PC: WhatsApp then
+        sends it as a playable audio. Not checked on every WhatsApp version: on a problem a
+        screenshot is saved in logs/."""
+        import base64
+        ext = os.path.splitext(path)[1].lower()
+        with open(path, "rb") as f:
+            data = base64.b64encode(f.read()).decode()
+        dropped = self.page.evaluate(
+            """([data, name, type]) => {
+                const target = document.querySelector('#main') || document.querySelector('footer');
+                if (!target) return false;
+                const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+                const dt = new DataTransfer();
+                dt.items.add(new File([bytes], name, { type }));
+                for (const kind of ['dragenter', 'dragover', 'drop']) {
+                    target.dispatchEvent(new DragEvent(kind, { bubbles: true, cancelable: true, dataTransfer: dt }));
+                }
+                return true;
+            }""",
+            [data, os.path.basename(path), AUDIO_TYPES.get(ext, "audio/mp4")],
+        )
+        if not dropped:
+            self.screenshot("audio_no_chat")
+            return False, "ما لقيناش الشات باش نحطو الأوديو"
+        send = self.page.locator(SEL_MEDIA_SEND).first
+        deadline = time.monotonic() + 20
+        while not (send.count() and send.is_visible()):
+            if time.monotonic() > deadline:
+                self.screenshot("audio_no_preview")
+                return False, "ما بانش زر الإرسال ديال الأوديو"
+            time.sleep(0.5)
+        send.click()
+        # Sent once the preview is gone and nothing is still uploading.
+        deadline = time.monotonic() + timeout_s
+        time.sleep(1)
+        while time.monotonic() < deadline:
+            if not send.count() and not self.page.locator(SEL_PENDING).count():
+                return True, "audio sent"
+            time.sleep(0.5)
+        self.screenshot("audio_not_confirmed")
+        return False, "ما تأكدش إرسال الأوديو"
+
+    def screenshot(self, name):
+        try:
+            folder = os.path.join(HERE, "logs")
+            os.makedirs(folder, exist_ok=True)
+            self.page.screenshot(path=os.path.join(folder, f"{datetime.now():%Y%m%d_%H%M%S}_{name}.png"))
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- the PC's Chrome profiles
@@ -446,6 +526,9 @@ def main(argv=None):
                                                         "them and --pause after each group (default: %(default)s; 0 = no groups)")
     p.add_argument("--pause", type=float, default=180, help="seconds to wait after each group (default: %(default)s)")
     p.add_argument("--max", type=int, default=0, help="stop after this many messages (0 = all)")
+    p.add_argument("--audio-dir", help="folder with 1.m4a, 2.m4a… : after the text, each customer also gets "
+                                       "the audio of today's day of the month (day 16 → 1.m4a again with 15 files)")
+    p.add_argument("--audio", help="one audio file sent after the text to everyone (instead of --audio-dir)")
     p.add_argument("--retry-no-whatsapp", action="store_true",
                    help="also try the numbers found not on WhatsApp in earlier runs")
     p.add_argument("--dry-run", action="store_true", help="only print who would get which message")
@@ -542,6 +625,20 @@ def main(argv=None):
     if not todo:
         return 0
     show_list(todo, today)
+    audio = None
+    if args.audio:
+        if not os.path.isfile(args.audio):
+            p.error(f"no audio file «{args.audio}»")
+        audio = args.audio
+    elif args.audio_dir:
+        if not os.path.isdir(args.audio_dir):
+            p.error(f"no folder «{args.audio_dir}»")
+        audios = numbered_audios(args.audio_dir)
+        if not audios:
+            p.error(f"no audio named 1.m4a, 2.m4a… in «{args.audio_dir}»")
+        audio = audio_for_day(audios, today.day)
+    if audio:
+        print(f"\n🎤 الأوديو ديال اليوم ({today.day} فالشهر): {os.path.basename(audio)} · كيتصيفط من بعد الرسالة")
     if args.dry_run:
         print("\nمثال ديال الرسالة (الأول فاللائحة):\n")
         print(todo[0].message)
@@ -557,13 +654,19 @@ def main(argv=None):
             print("🛑 تحبس، ما تصيفط والو.")
             return 0
 
-    sent = failed = skipped = 0
+    sent = failed = skipped = audio_failed = 0
     with WhatsApp(args.profile_dir, headless=args.headless, chrome=args.chrome) as wa:
         if not wa.login():
             print("❌ ماشي داخل لواتساب ويب. شغل --login-only الأول.")
             return 1
         for i, c in enumerate(todo, start=1):
             result, detail = wa.send(c.phone, c.message)
+            if result == SENT and audio:
+                # The text counts as sent whatever happens to the audio (never send the text twice).
+                ok, audio_detail = wa.send_audio(audio)
+                detail = f"{detail} · {os.path.basename(audio)} {'✓' if ok else '✗ ' + audio_detail}"
+                if not ok:
+                    audio_failed += 1
             write_log(args.log, c, result, detail)
             mark = {SENT: "✅", NO_WHATSAPP: "🚫", FAILED: "❌"}[result]
             print(f"{mark} [{i}/{len(todo)}] {c.name} +{c.phone}: {detail}")
@@ -586,6 +689,8 @@ def main(argv=None):
                 print(f"⏳ كنتسناو {wait / 60:.1f} دقيقة…" if wait >= 60 else f"⏳ كنتسناو {wait:.0f} ثانية…")
                 time.sleep(wait)
     print(f"\n🎉 سالينا: {sent} تصيفطو، {skipped} ماشي فواتساب، {failed} ما تصيفطوش. السجل: {args.log}")
+    if audio and audio_failed:
+        print(f"⚠️  الأوديو ما تصيفطش لـ {audio_failed} زبون (الرسالة وصلات). شوف الصور فـ {os.path.join(HERE, 'logs')}")
     return 0 if not failed else 2
 
 
