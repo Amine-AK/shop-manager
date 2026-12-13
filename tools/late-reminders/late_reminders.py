@@ -12,6 +12,10 @@ Examples:
     python late_reminders.py --login-only
     python late_reminders.py --sheet-id <ID> --credentials service_account.json
     python late_reminders.py --csv zbna.csv            # the tab downloaded as CSV
+    python late_reminders.py --xlsx backup.xlsx        # the Excel backup of the whole sheet
+
+Before sending anything it shows the list (name, number, due date, amount left)
+and asks «نصيفطو؟». --yes skips the question.
 """
 
 import argparse
@@ -75,7 +79,20 @@ def google_client(args, env):
     })
 
 
+def load_xlsx(path, tab):
+    """Rows of one tab of an Excel file (the backup of the Google Sheet), header dropped."""
+    from openpyxl import load_workbook
+    wb = load_workbook(path, read_only=True, data_only=True)
+    if tab not in wb.sheetnames:
+        raise SystemExit(f"❌ ما لقيناش الورقة «{tab}» فـ {path}. الأوراق لي فيه: {', '.join(wb.sheetnames)}")
+    rows = [["" if v is None else v for v in r] for r in wb[tab].iter_rows(values_only=True)]
+    wb.close()
+    return rows[1:]
+
+
 def load_rows(args, env):
+    if args.xlsx:
+        return load_xlsx(args.xlsx, args.tab)
     if args.csv:
         with open(args.csv, newline="", encoding="utf-8-sig") as f:
             return list(csv.reader(f))[1:]
@@ -91,7 +108,13 @@ def number(value):
 
 
 def parse_date(value):
-    """yyyy-mm-dd, dd/mm/yyyy or a Sheets serial number → date, else None."""
+    """yyyy-mm-dd, dd/mm/yyyy, an Excel date or a Sheets serial number → date, else None."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(int(value))
     text = str(value or "").strip()
     try:
         if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", text):
@@ -104,6 +127,15 @@ def parse_date(value):
     except ValueError:
         pass
     return None
+
+
+def text_cell(v):
+    """A cell as text; Excel gives numbers (661234567.0 → «661234567»)."""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    if isinstance(v, (datetime, date)):
+        return v.strftime("%Y-%m-%d")
+    return str(v).strip()
 
 
 def intl_phone(phone):
@@ -148,7 +180,7 @@ class Late:
 def late_customers(rows, today):
     out = []
     for i, r in enumerate(rows, start=2):
-        cell = lambda c: r[c].strip() if c < len(r) else ""
+        cell = lambda c: text_cell(r[c]) if c < len(r) else ""
         if not cell(COL_ID) or not cell(COL_NAME):
             continue
         due = parse_date(cell(COL_DUE))
@@ -316,6 +348,21 @@ def next_wait(now, until, left, minimum):
     return max(minimum, base * random.uniform(0.7, 1.3))
 
 
+# ---------------------------------------------------------------- the list shown before sending
+
+def show_list(todo, today):
+    """One line per customer: number in the list, name, phone, due date, days late, amount left."""
+    width = min(30, max(len("الاسم"), *(len(c.name) for c in todo)))
+    print(f"{'#':>4}  {'الاسم':<{width}}  {'الهاتف':<14}  {'الدفعة':<10}  {'فات بـ':>7}  {'الباقي':>10}")
+    print("-" * (width + 54))
+    for i, c in enumerate(todo, start=1):
+        name = c.name if len(c.name) <= width else c.name[:width - 1] + "…"
+        print(f"{i:>4}  {name:<{width}}  +{c.phone:<13}  {c.due:%d/%m/%Y}  {(today - c.due).days:>4} يوم  {amount(c.remaining):>10}")
+    total = sum(c.remaining for c in todo)
+    print("-" * (width + 54))
+    print(f"      {len(todo)} زبون · المجموع الباقي {amount(total)} درهم")
+
+
 # ---------------------------------------------------------------- main
 
 def main(argv=None):
@@ -323,6 +370,8 @@ def main(argv=None):
     src = p.add_mutually_exclusive_group()
     src.add_argument("--sheet-id", help="Google Sheet ID (the long code in the sheet URL)")
     src.add_argument("--csv", help="the «الزبناء» tab downloaded as CSV")
+    src.add_argument("--xlsx", help="Excel backup of the sheet (.xlsx), the «الزبناء» tab is read")
+    p.add_argument("--yes", action="store_true", help="send without asking (the list is still shown)")
     p.add_argument("--credentials", default="service_account.json", help="service account JSON key")
     p.add_argument("--env", default=".env", help="or read GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL and "
                                                  "GOOGLE_PRIVATE_KEY from this file (default: %(default)s)")
@@ -371,11 +420,11 @@ def main(argv=None):
             ok = wa.login()
         print("✅ دخلتي، الجلسة تحفظات." if ok else "❌ ما تكملش الدخول.")
         return 0 if ok else 1
-    if not (args.sheet_id or args.csv):
+    if not (args.sheet_id or args.csv or args.xlsx):
         env = read_env_file(args.env)
         args.sheet_id = os.environ.get("GOOGLE_SHEET_ID") or env.get("GOOGLE_SHEET_ID")
         if not args.sheet_id:
-            p.error(f"give --sheet-id or --csv, or put GOOGLE_SHEET_ID in {args.env}")
+            p.error(f"give --xlsx, --csv or --sheet-id, or put GOOGLE_SHEET_ID in {args.env}")
 
     today = date.fromisoformat(args.today) if args.today else datetime.now(TIMEZONE).date()
     late = late_customers(load_rows(args, {**read_env_file(args.env), **os.environ}), today)
@@ -402,10 +451,23 @@ def main(argv=None):
         every = (until - datetime.now(TIMEZONE)).total_seconds() / len(todo)
         print(f"⏱️  تقريبا رسالة كل {every / 60:.1f} دقيقة حتى {args.until}")
     print()
-    if args.dry_run or not todo:
-        for c in todo:
-            print(f"--- سطر {c.row} | {c.name} | +{c.phone} | فات بـ {(today - c.due).days} يوم\n{c.message}\n")
+    if not todo:
         return 0
+    show_list(todo, today)
+    if args.dry_run:
+        print("\nمثال ديال الرسالة (الأول فاللائحة):\n")
+        print(todo[0].message)
+        return 0
+    if not args.yes:
+        print("\nمثال ديال الرسالة:\n")
+        print(todo[0].message)
+        try:
+            answer = input(f"\nنصيفطو لهاد {len(todo)} زبون؟ كتب «نعم» ولا y باش تبدا، أي حاجة أخرى كتوقف: ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("نعم", "y", "yes", "o", "oui"):
+            print("🛑 تحبس، ما تصيفط والو.")
+            return 0
 
     sent = failed = 0
     with WhatsApp(args.profile_dir, headless=args.headless, chrome=args.chrome) as wa:

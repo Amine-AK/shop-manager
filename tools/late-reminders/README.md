@@ -21,7 +21,14 @@ awake and online, with the window open, until it ends. Stopped in the middle?
 Run the same command again: who already got today's reminder is skipped.
 
 The sheet must be shared with the service account's `client_email`. Instead of
-`--sheet-id`, `--csv file.csv` reads the tab downloaded as CSV.
+`--sheet-id`, `--xlsx backup.xlsx` reads an Excel backup of the sheet (no Google
+key needed; the «الزبناء» tab is used, `--tab` for another), and `--csv file.csv`
+reads the tab downloaded as CSV.
+
+Before sending anything, the script shows the list of late customers (name,
+number, due date, days late, amount left) and one example message, then asks
+«نصيفطو؟»: type «نعم» or `y` to start, anything else stops without sending.
+`--yes` skips the question; `--dry-run` only shows the list.
 
 **Or with the web app's `.env`:** put a file named `.env` next to the script with
 `GOOGLE_SHEET_ID`, `GOOGLE_SERVICE_ACCOUNT_EMAIL` and `GOOGLE_PRIVATE_KEY` (same
