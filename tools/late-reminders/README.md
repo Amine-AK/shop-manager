@@ -26,3 +26,14 @@ The sheet must be shared with the service account's `client_email`. Instead of
 ⚠️ Sending many messages a few seconds apart to people who never wrote to the
 shop's number can get the number blocked by WhatsApp. For a long list use
 `--until`, and try `--max 10` first.
+
+## Using Google Chrome / staying logged in
+
+The QR code is scanned **once**: the login is kept in the folder `.wa-profile`
+next to the script, and every later run opens WhatsApp already logged in.
+`--chrome` uses the Google Chrome installed on the PC instead of Playwright's
+browser (then `python -m playwright install chromium` is not needed).
+
+Your everyday Chrome profile can't be used directly: Chrome refuses to be
+driven by a script on its own default profile, and a profile can't be open in
+two windows at once. Use the script's own profile and scan the QR once.

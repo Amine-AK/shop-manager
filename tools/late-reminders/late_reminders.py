@@ -158,14 +158,23 @@ SEL_PENDING = 'span[data-icon="msg-time"]'
 
 
 class WhatsApp:
-    def __init__(self, profile_dir, headless=False):
-        self.profile_dir, self.headless = profile_dir, headless
+    def __init__(self, profile_dir, headless=False, chrome=False):
+        self.profile_dir, self.headless, self.chrome = profile_dir, headless, chrome
 
     def __enter__(self):
         from playwright.sync_api import sync_playwright
         self._pw = sync_playwright().start()
-        self._ctx = self._pw.chromium.launch_persistent_context(self.profile_dir, headless=self.headless,
-                                                                viewport={"width": 1280, "height": 900})
+        options = {"headless": self.headless, "viewport": {"width": 1280, "height": 900}}
+        if self.chrome:
+            # The Google Chrome installed on the PC instead of Playwright's Chromium.
+            options["channel"] = "chrome"
+        try:
+            self._ctx = self._pw.chromium.launch_persistent_context(self.profile_dir, **options)
+        except Exception as e:
+            self._pw.stop()
+            if "already in use" in str(e) or "ProcessSingleton" in str(e):
+                raise SystemExit("❌ هاد البروفيل محلول فـ Chrome آخر. سد Chrome كامل (حتى من جنب الساعة) وعاود.")
+            raise
         self.page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
         return self
 
@@ -234,12 +243,13 @@ def main(argv=None):
     p.add_argument("--login-only", action="store_true", help="open WhatsApp Web to scan the QR code, then exit")
     p.add_argument("--headless", action="store_true", help="hide the browser (after the QR code was scanned)")
     p.add_argument("--profile-dir", default=".wa-profile", help="keeps the WhatsApp login")
+    p.add_argument("--chrome", action="store_true", help="use the Google Chrome installed on the PC")
     p.add_argument("--log", default="sent_log.csv", help="log of the messages (a customer gets one per day)")
     p.add_argument("--today", help="pretend today is YYYY-MM-DD (tests)")
     args = p.parse_args(argv)
 
     if args.login_only:
-        with WhatsApp(args.profile_dir) as wa:
+        with WhatsApp(args.profile_dir, chrome=args.chrome) as wa:
             ok = wa.login()
         print("✅ دخلتي، الجلسة تحفظات." if ok else "❌ ما تكملش الدخول.")
         return 0 if ok else 1
@@ -277,7 +287,7 @@ def main(argv=None):
         return 0
 
     sent = failed = 0
-    with WhatsApp(args.profile_dir, headless=args.headless) as wa:
+    with WhatsApp(args.profile_dir, headless=args.headless, chrome=args.chrome) as wa:
         if not wa.login():
             print("❌ ماشي داخل لواتساب ويب. شغل --login-only الأول.")
             return 1
