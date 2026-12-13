@@ -33,6 +33,9 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 TIMEZONE = ZoneInfo("Africa/Casablanca")
+# The script's own folder: the list of sent messages and the WhatsApp login live here,
+# whatever folder the script is started from.
+HERE = os.path.dirname(os.path.abspath(__file__))
 TAB = "الزبناء"
 SHOP_NAME = "ELECTRO-LMESTOUR"
 SHOP_PHONE = "0662275062"
@@ -200,11 +203,19 @@ def late_customers(rows, today):
 LOG_FIELDS = ["sent_at", "row", "name", "phone", "due", "remaining", "result", "detail"]
 
 
-def sent_today(log_path, today):
+def already_sent(log_path, today, days):
+    """{phone: day it was last sent} for the reminders sent in the last `days` days (today included).
+    A restart, today or within these days, never sends the same customer twice."""
     if not os.path.exists(log_path):
-        return set()
+        return {}
+    since = (today - timedelta(days=max(1, days) - 1)).isoformat()
+    out = {}
     with open(log_path, newline="", encoding="utf-8") as f:
-        return {e["phone"] for e in csv.DictReader(f) if e["result"] == "sent" and e["sent_at"][:10] == today.isoformat()}
+        for e in csv.DictReader(f):
+            day = e["sent_at"][:10]
+            if e["result"] == SENT and since <= day <= today.isoformat():
+                out[e["phone"]] = max(day, out.get(e["phone"], ""))
+    return out
 
 
 def not_on_whatsapp(log_path):
@@ -440,13 +451,16 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="only print who would get which message")
     p.add_argument("--login-only", action="store_true", help="open WhatsApp Web to scan the QR code, then exit")
     p.add_argument("--headless", action="store_true", help="hide the browser (after the QR code was scanned)")
-    p.add_argument("--profile-dir", default=".wa-profile", help="keeps the WhatsApp login")
+    p.add_argument("--profile-dir", default=os.path.join(HERE, ".wa-profile"), help="keeps the WhatsApp login (next to the script)")
     p.add_argument("--chrome", action="store_true", help="use the Google Chrome installed on the PC")
     p.add_argument("--list-chrome-profiles", action="store_true", help="show the PC's Chrome profiles, then exit")
     p.add_argument("--from-chrome-profile", metavar="PROFILE",
                    help="copy the WhatsApp login of this Chrome profile (folder, name or email; "
                         "see --list-chrome-profiles). Close Chrome first.")
-    p.add_argument("--log", default="sent_log.csv", help="log of the messages (a customer gets one per day)")
+    p.add_argument("--log", default=os.path.join(HERE, "sent_log.csv"),
+                   help="list of the messages sent, next to the script (who is in it is skipped, see --skip-days)")
+    p.add_argument("--skip-days", type=int, default=7,
+                   help="skip customers already reminded in the last N days (default: %(default)s; 1 = today only)")
     p.add_argument("--today", help="pretend today is YYYY-MM-DD (tests)")
     args = p.parse_args(argv)
 
@@ -485,18 +499,23 @@ def main(argv=None):
 
     today = date.fromisoformat(args.today) if args.today else datetime.now(TIMEZONE).date()
     late = late_customers(load_rows(args, {**read_env_file(args.env), **os.environ}), today)
-    done = sent_today(args.log, today)
+    done = already_sent(args.log, today, args.skip_days)
     no_wa = set() if args.retry_no_whatsapp else not_on_whatsapp(args.log)
-    todo = []
+    todo, skipped_sent, skipped_no_wa = [], [], []
     for c in late:
         if not re.fullmatch(r"\d{11,15}", c.phone):
             print(f"⚠️  سطر {c.row} {c.name}: الرقم غالط، تخطيناه")
         elif c.phone in no_wa:
-            print(f"🚫 سطر {c.row} {c.name}: الرقم ماشي فواتساب (من قبل)، تخطيناه")
+            skipped_no_wa.append(c)
         elif c.phone in done:
-            print(f"⏭️  سطر {c.row} {c.name}: توصل بتذكير اليوم، تخطيناه")
+            skipped_sent.append(c)
         else:
             todo.append(c)
+    print(f"\n📒 لائحة الرسائل لي تصيفطو: {args.log}")
+    if skipped_sent:
+        print(f"⏭️  {len(skipped_sent)} زبون توصلو بتذكير فآخر {args.skip_days} أيام، تخطيناهم (ما غاديش يتعاود ليهم)")
+    if skipped_no_wa:
+        print(f"🚫 {len(skipped_no_wa)} رقم ماشي فواتساب (من قبل)، تخطيناهم")
     if args.max:
         todo = todo[:args.max]
 

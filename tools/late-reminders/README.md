@@ -3,8 +3,9 @@
 `late_reminders.py` reads the «الزبناء» tab of the credit sheet (the
 ELECTRO-LMESTOUR credit app), finds the late customers (still owe money and
 «الدفعة المقبلة» is before today) and sends each one a reminder on WhatsApp
-Web, one message every 2 seconds (`--delay`), or spread until a time of day (`--until`). A customer gets at most one
-reminder per day (`sent_log.csv`).
+Web. Every message sent is written at once in `sent_log.csv` (next to the
+script): stopping the script (Ctrl+C) and starting it again never sends twice;
+whoever got a reminder in the last 7 days is skipped (`--skip-days`).
 
 ```bash
 pip install -r requirements.txt
