@@ -23,6 +23,11 @@ Run the same command again: who already got today's reminder is skipped.
 The sheet must be shared with the service account's `client_email`. Instead of
 `--sheet-id`, `--csv file.csv` reads the tab downloaded as CSV.
 
+**Or with the web app's `.env`:** put a file named `.env` next to the script with
+`GOOGLE_SHEET_ID`, `GOOGLE_SERVICE_ACCOUNT_EMAIL` and `GOOGLE_PRIVATE_KEY` (same
+lines as the app). Then neither `--sheet-id` nor a JSON key is needed:
+`python late_reminders.py --chrome --dry-run`. Never share or commit this file.
+
 ⚠️ Sending many messages a few seconds apart to people who never wrote to the
 shop's number can get the number blocked by WhatsApp. For a long list use
 `--until`, and try `--max 10` first.

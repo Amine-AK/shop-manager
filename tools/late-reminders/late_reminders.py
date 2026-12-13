@@ -40,13 +40,46 @@ MANUAL_PERIODS = ("تحديد يدوي", "تحديث يدوي")
 
 # ---------------------------------------------------------------- reading the sheet
 
-def load_rows(args):
+def read_env_file(path):
+    """KEY=value lines of a .env file (the same one as the web app), quotes removed."""
+    values = {}
+    if not os.path.exists(path):
+        return values
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            values[key.strip()] = value
+    return values
+
+
+def google_client(args, env):
+    """A service account from the JSON key file, or else from the .env values."""
+    import gspread
+    if os.path.exists(args.credentials):
+        return gspread.service_account(filename=args.credentials)
+    email, key = env.get("GOOGLE_SERVICE_ACCOUNT_EMAIL"), env.get("GOOGLE_PRIVATE_KEY")
+    if not email or not key:
+        raise SystemExit(f"❌ ما لقيناش {args.credentials} ولا GOOGLE_SERVICE_ACCOUNT_EMAIL / GOOGLE_PRIVATE_KEY فـ {args.env}")
+    return gspread.service_account_from_dict({
+        "type": "service_account",
+        "client_email": email,
+        # The .env keeps the key on one line with literal \n.
+        "private_key": key.replace("\\n", "\n"),
+        "token_uri": "https://oauth2.googleapis.com/token",
+    })
+
+
+def load_rows(args, env):
     if args.csv:
         with open(args.csv, newline="", encoding="utf-8-sig") as f:
             return list(csv.reader(f))[1:]
-    import gspread
-    client = gspread.service_account(filename=args.credentials)
-    ws = client.open_by_key(args.sheet_id).worksheet(args.tab)
+    ws = google_client(args, env).open_by_key(args.sheet_id).worksheet(args.tab)
     return ws.get_all_values()[1:]
 
 
@@ -291,6 +324,8 @@ def main(argv=None):
     src.add_argument("--sheet-id", help="Google Sheet ID (the long code in the sheet URL)")
     src.add_argument("--csv", help="the «الزبناء» tab downloaded as CSV")
     p.add_argument("--credentials", default="service_account.json", help="service account JSON key")
+    p.add_argument("--env", default=".env", help="or read GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL and "
+                                                 "GOOGLE_PRIVATE_KEY from this file (default: %(default)s)")
     p.add_argument("--tab", default=TAB, help="tab name (default: %(default)s)")
     p.add_argument("--delay", type=float, default=2, help="seconds between two messages (default: %(default)s)")
     p.add_argument("--until", help="spread the messages until this time today, e.g. 20:00 (the wait is "
@@ -337,10 +372,13 @@ def main(argv=None):
         print("✅ دخلتي، الجلسة تحفظات." if ok else "❌ ما تكملش الدخول.")
         return 0 if ok else 1
     if not (args.sheet_id or args.csv):
-        p.error("give --sheet-id or --csv")
+        env = read_env_file(args.env)
+        args.sheet_id = os.environ.get("GOOGLE_SHEET_ID") or env.get("GOOGLE_SHEET_ID")
+        if not args.sheet_id:
+            p.error(f"give --sheet-id or --csv, or put GOOGLE_SHEET_ID in {args.env}")
 
     today = date.fromisoformat(args.today) if args.today else datetime.now(TIMEZONE).date()
-    late = late_customers(load_rows(args), today)
+    late = late_customers(load_rows(args, {**read_env_file(args.env), **os.environ}), today)
     done = sent_today(args.log, today)
     todo = []
     for c in late:
