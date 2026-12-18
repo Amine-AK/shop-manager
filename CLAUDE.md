@@ -19,6 +19,9 @@ phones and the shop PC, works offline.
 - **Database = one Google Sheet** (Sheets REST API, service account), one tab
   per table. No SQL database.
 - Detailed user-facing docs: `web/README.md` (long; search it, don't read it all).
+- `tools/late-reminders/`: a separate Python script (not part of the app) that sends WhatsApp
+  reminders to the late customers of the **old credit sheet** (ELECTRO-LMESTOUR, tab «الزبناء»).
+  See its own section below and `tools/late-reminders/README.md`.
 
 ## Conventions (follow them)
 
@@ -149,6 +152,36 @@ UI calls data.run(label, ...ops)  →  op queued, applied locally (optimistic), 
 - The `.wasm` is copied by `web/scripts/copy-zxing-wasm.mjs` (postinstall / predev / prebuild) from the
   direct dependency `zxing-wasm` (exact version; its package.json isn't exported, so a fixed path) into
   `web/public/scanner/` (git-ignored).
+
+## WhatsApp reminders script (`tools/late-reminders/late_reminders.py`)
+
+Python 3 + Playwright (WhatsApp Web) + openpyxl / gspread; runs on the owner's Windows PC (Git Bash,
+`py`). Not tested against a real WhatsApp in the sandbox: selectors may need a fix from a screenshot.
+
+- **Customers:** tab «الزبناء» of the credit sheet (A id, B name, C phone, D instalment, E period,
+  F next due date, J remaining). Late = remaining > 0 and next due date before today (Casablanca).
+  Sources: `--xlsx` (the app's Excel backup, no Google key), `--csv`, `--sheet-id` (service account
+  JSON, or `GOOGLE_*` read from `--env` = the app's `.env`). `--tab` for another tab name.
+- **Before sending:** prints the list (name, number, due date, days late, amount left, total) and one
+  example message, then asks «نعم» / y (`--yes` skips the question, `--dry-run` only shows).
+- **Pacing:** default groups of 10 (`--batch 10 --delay 30 --pause 180`: ~30 s between messages,
+  ~3 min rest after each group, ±15 % random); or `--until HH:MM` (time left ÷ messages left, ±30 %).
+- **Not on WhatsApp:** detected from the popup text (en / fr / ar words in `NOT_ON_WHATSAPP`,
+  written from memory), skipped at once (no wait, not counted in the group), remembered.
+  «Use here» popup clicked by itself.
+- **List of sent messages:** `sent_log.csv` next to the script, written after each message; customers
+  reminded in the last 7 days (`--skip-days`) and numbers not on WhatsApp (`--retry-no-whatsapp`) are
+  skipped, so a restart never sends twice. A failed message is tried again next run.
+- **Audio:** `--audio-dir audios` sends N.m4a after the text, N from today's day of the month
+  (15 files: day 16 → 1 again; `audio_for_day`); `--audio file` = one fixed file. The file is dropped
+  on the chat (DataTransfer) so WhatsApp sends a playable audio (not a voice note). A failed audio
+  never resends the text; screenshots of problems in `logs/`.
+- **Browser:** its own profile `.wa-profile` next to the script (QR scanned once). `--chrome` = the
+  installed Google Chrome. Chrome refuses scripts on everyday profiles, so
+  `--list-chrome-profiles` / `--from-chrome-profile <folder|name|email>` copy that profile's WhatsApp
+  Web data (IndexedDB + Local Storage) into `.wa-profile` (Chrome closed first).
+- Message text and signature: `Late.message` (shop name / phone constants at the top).
+- Git-ignored next to it: `.wa-profile/`, `sent_log.csv`, `service_account.json`, `logs/`.
 
 ## Roadmap (product work, in phases; stop after each one for the owner to test)
 
